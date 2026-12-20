@@ -111,53 +111,104 @@ public class AppVersionChecker {
     // why oh why is the JSON API so poorly integrated into java?
     @SuppressWarnings("unchecked")
     private void triggerFromJson(JSONObject jo) throws JSONException {
-
-        final ArrayList<String> changelog = new ArrayList<String>();
-
-        // keep a sorted map of versionCode to the version information objects.
-        // Most recent is at the top.
+        // Two supported manifest layouts:
+        // 1) Upstream multi-version schema: { "package": {...}, "32.99": { "versionCode": 2489, ... }, ... }
+        // 2) Fork single-latest schema: { "package": {...}, "versionName": "32.99", "versionCode": 2489,
+        //    "changelog": [...], "changelog_ar": [...], "downloadUrlList_arm64-v8a": [...] }
+        // Some single-version manifests put the version fields inside the "package" object or
+        // under a "versionName" object instead. Handle all of those tolerantly.
         final TreeMap<Integer, JSONObject> versionMap = new TreeMap<Integer, JSONObject>(new Comparator<Integer>() {
             public int compare(Integer object1, Integer object2) {
                 return object2.compareTo(object1);
             }
         });
 
+        final JSONObject packageInfo;
+        if (jo.optJSONObject("package") != null) {
+            packageInfo = jo.optJSONObject("package");
+        } else {
+            packageInfo = jo;
+        }
+        mVersionInfo = packageInfo;
+
+        JSONObject flatVersion = null;
+
         for (final Iterator<String> i = jo.keys(); i.hasNext(); ) {
-            final String versionName = i.next();
-            if (versionName.equals("package")) {
-                mVersionInfo = jo.getJSONObject(versionName);
+            final String key = i.next();
+            final Object value = jo.opt(key);
+
+            if ("package".equals(key)) {
+                // Handled above. May also contain the flat single-version fields.
+                if (value instanceof JSONObject && ((JSONObject) value).has("versionCode")) {
+                    flatVersion = (JSONObject) value;
+                }
                 continue;
             }
-            final JSONObject versionInfo = jo.getJSONObject(versionName);
-            versionInfo.put("versionName", versionName);
 
-            final int versionCode = versionInfo.getInt("versionCode");
-            versionMap.put(versionCode, versionInfo);
+            if (value instanceof JSONObject) {
+                final JSONObject obj = (JSONObject) value;
+                if ("versionName".equals(key) && obj.has("versionCode")) {
+                    // { "versionName": { "versionCode": ..., "name": "32.99", ... } }
+                    JSONObject info = new JSONObject(obj.toString());
+                    if (!info.has("versionName")) {
+                        String name = info.optString("name", null);
+                        if (name == null || name.isEmpty()) {
+                            name = info.optString("version", null);
+                        }
+                        info.put("versionName", name != null && !name.isEmpty()
+                                ? name : String.valueOf(info.optInt("versionCode")));
+                    }
+                    versionMap.put(info.getInt("versionCode"), info);
+                } else if (obj.has("versionCode")) {
+                    JSONObject info = new JSONObject(obj.toString());
+                    info.put("versionName", key);
+                    versionMap.put(info.getInt("versionCode"), info);
+                }
+                // Other objects (e.g. metadata) are ignored.
+            }
         }
 
-        if (mVersionInfo == null) {
-            return;
+        if (jo.has("versionCode") && !jo.isNull("versionCode")) {
+            flatVersion = jo;
+        }
+
+        if (flatVersion != null && flatVersion != packageInfo) {
+            // Only when the package object carried the version fields.
+            JSONObject info = new JSONObject(flatVersion.toString());
+            String name = getVersionName(flatVersion, jo, versionMap);
+            info.put("versionName", name);
+            versionMap.put(info.getInt("versionCode"), info);
+        } else if (flatVersion != null && flatVersion == jo && jo.has("versionCode")) {
+            JSONObject info = new JSONObject(jo.toString());
+            String name = getVersionName(jo, jo, versionMap);
+            info.put("versionName", name);
+            versionMap.put(info.getInt("versionCode"), info);
+        }
+
+        if (versionMap.isEmpty()) {
+            // Last chance: package object with versionCode.
+            if (packageInfo != null && packageInfo.has("versionCode") && packageInfo != jo) {
+                JSONObject info = new JSONObject(packageInfo.toString());
+                String name = getVersionName(packageInfo, jo, versionMap);
+                info.put("versionName", name);
+                versionMap.put(info.getInt("versionCode"), info);
+            }
+        }
+
+        if (versionMap.isEmpty()) {
+            throw new JSONException("Update manifest contains no version information");
         }
 
         final int latestVersionNumber = versionMap.firstKey();
-        final String latestVersionName = versionMap.get(latestVersionNumber).getString("versionName");
+        final String latestVersionName = versionMap.get(latestVersionNumber).optString("versionName", String.valueOf(latestVersionNumber));
 
-        final Uri[] downloadUrls;
+        final Uri[] downloadUrls = parseDownloadUrls(packageInfo, jo);
 
-        if (mVersionInfo.has("downloadUrlList_" + DeviceHelpers.getPrimaryAbi())) {
-            JSONArray urls = mVersionInfo.getJSONArray("downloadUrlList_" + DeviceHelpers.getPrimaryAbi());
-            downloadUrls = parse(urls);
-        } else if (mVersionInfo.has("downloadUrlList")) {
-            JSONArray urls = mVersionInfo.getJSONArray("downloadUrlList");
-            downloadUrls = parse(urls);
-        } else {
-            String url = mVersionInfo.getString("downloadUrl");
-            downloadUrls = new Uri[]{Uri.parse(url)};
+        if (downloadUrls == null || downloadUrls.length == 0) {
+            throw new JSONException("Update manifest contains no download URL");
         }
 
-        if (downloadUrls != null) {
-            mListener.processDownloadUrls(downloadUrls);
-        }
+        mListener.processDownloadUrls(downloadUrls);
 
         if (mCurrentAppVersion > latestVersionNumber) {
             Log.d(TAG, "We're newer than the latest published version (" + latestVersionName + "). Living in the future...");
@@ -172,38 +223,136 @@ public class AppVersionChecker {
         }
 
         // construct the changelog. Newest entries are at the top.
+        final ArrayList<String> changelog = new ArrayList<String>();
         for (final Entry<Integer, JSONObject> version : versionMap.headMap(mCurrentAppVersion).entrySet()) {
-            final JSONObject versionInfo = version.getValue();
-
-            JSONArray versionChangelog = versionInfo.optJSONArray("changelog_" + LocaleUtility.getCurrentLanguage(mContext));
-
-            if (versionChangelog == null) {
-                versionChangelog = versionInfo.optJSONArray("changelog");
-            }
-
-            if (versionChangelog != null) {
-                final int len = versionChangelog.length();
-                for (int i = 0; i < len; i++) {
-                    changelog.add(versionChangelog.getString(i));
-                }
-            }
+            appendChangelog(version.getValue(), changelog);
         }
 
         mListener.onChangelogReceived(false, latestVersionName, latestVersionNumber, changelog, downloadUrls);
     }
 
+    private String getVersionName(JSONObject versionInfo, JSONObject root, TreeMap<Integer, JSONObject> versionMap) {
+        String name = null;
+
+        Object raw = versionInfo.opt("versionName");
+        if (raw instanceof String) {
+            name = (String) raw;
+        }
+
+        if ((name == null || name.isEmpty()) && versionInfo != root) {
+            raw = root.opt("versionName");
+            if (raw instanceof String) {
+                name = (String) raw;
+            }
+        }
+
+        if ((name == null || name.isEmpty()) && versionInfo.has("packageName")) {
+            // Not a version name; ignore.
+        }
+
+        if (name == null || name.isEmpty()) {
+            name = String.valueOf(versionInfo.optInt("versionCode"));
+        }
+
+        return name;
+    }
+
+    private void appendChangelog(JSONObject versionInfo, List<String> changelog) {
+        String lang = LocaleUtility.getCurrentLanguage(mContext);
+        Object localized = lang != null ? versionInfo.opt("changelog_" + lang) : null;
+
+        if (localized == null) {
+            localized = versionInfo.opt("changelog");
+        }
+
+        if (localized instanceof JSONArray) {
+            JSONArray array = (JSONArray) localized;
+            for (int i = 0; i < array.length(); i++) {
+                String line = array.optString(i, null);
+                if (line != null && !line.isEmpty()) {
+                    changelog.add(line);
+                }
+            }
+        } else if (localized instanceof String) {
+            String text = ((String) localized).trim();
+            if (!text.isEmpty()) {
+                for (String line : text.split("\\r?\\n")) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        changelog.add(trimmed);
+                    }
+                }
+            }
+        }
+    }
+
+    private Uri[] parseDownloadUrls(JSONObject packageInfo, JSONObject root) {
+        String abi = DeviceHelpers.getPrimaryAbi();
+
+        Uri[] urls = parseDownloadUrlsFrom(packageInfo, abi);
+        if (urls == null || urls.length == 0) {
+            urls = parseDownloadUrlsFrom(root, abi);
+        }
+
+        return urls != null ? urls : new Uri[]{};
+    }
+
+    private Uri[] parseDownloadUrlsFrom(JSONObject source, String abi) {
+        if (source == null) {
+            return null;
+        }
+
+        if (abi != null && !abi.isEmpty()) {
+            Uri[] abiUrls = parseUrlField(source, "downloadUrlList_" + abi);
+            if (abiUrls != null && abiUrls.length > 0) {
+                return abiUrls;
+            }
+        }
+
+        Uri[] universalUrls = parseUrlField(source, "downloadUrlList_universal");
+        if (universalUrls != null && universalUrls.length > 0) {
+            return universalUrls;
+        }
+
+        Uri[] listUrls = parseUrlField(source, "downloadUrlList");
+        if (listUrls != null && listUrls.length > 0) {
+            return listUrls;
+        }
+
+        Uri[] singleUrl = parseUrlField(source, "downloadUrl");
+        if (singleUrl != null && singleUrl.length > 0) {
+            return singleUrl;
+        }
+
+        return null;
+    }
+
+    private Uri[] parseUrlField(JSONObject source, String field) {
+        Object value = source.opt(field);
+        if (value == null || value == JSONObject.NULL) {
+            return null;
+        }
+
+        if (value instanceof JSONArray) {
+            return parse((JSONArray) value);
+        }
+
+        if (value instanceof String && !((String) value).isEmpty()) {
+            return new Uri[]{Uri.parse((String) value)};
+        }
+
+        return null;
+    }
+
     private Uri[] parse(JSONArray urls) {
         List<Uri> res = new ArrayList<>();
         for (int i = 0; i < urls.length(); i++) {
-            String url = null;
-            try {
-                url = urls.getString(i);
-            } catch (JSONException e) {
-                e.printStackTrace();
-            }
+            Object value = urls.opt(i);
+            String url = value instanceof String ? (String) value : null;
 
-            if (url != null)
+            if (url != null && !url.isEmpty()) {
                 res.add(Uri.parse(url));
+            }
         }
         return res.toArray(new Uri[] {});
     }
